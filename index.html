@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>MediaPipe 隔空手势 (修复运行版)</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #222; font-family: sans-serif; user-select: none; }
+        
+        /* 提示框 */
+        #status-box {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: white; background: rgba(0,0,0,0.8); padding: 20px; border-radius: 10px;
+            text-align: center; max-width: 80%; pointer-events: none; z-index: 9999;
+        }
+
+        /* 舞台容器 */
+        .stage { 
+            position: relative; 
+            width: 100vw; 
+            height: 100vh; 
+            transform: scaleX(-1); /* 镜像翻转 */
+            transition: transform 0.3s; 
+        }
+
+        /* 视频和画板 */
+        #input_video { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; }
+        #output_canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 2; }
+        
+        /* 悬浮菜单 */
+        #toolbar {
+            position: absolute; top: 20px; left: 50%; transform: translateX(-50%);
+            background: rgba(255, 255, 255, 0.95); padding: 10px 25px; border-radius: 50px;
+            display: flex; gap: 15px; z-index: 100; box-shadow: 0 4px 15px rgba(0,0,0,0.3);
+            align-items: center;
+        }
+        .tool {
+            width: 45px; height: 45px; border-radius: 50%; border: 2px solid transparent; cursor: pointer;
+            display: flex; align-items: center; justify-content: center; font-size: 22px; transition: 0.2s;
+            background: #f0f0f0;
+        }
+        .tool:hover { background: #e0e0e0; }
+        .tool.active { transform: scale(1.15); border-color: #007AFF; background: #fff; box-shadow: 0 0 10px rgba(0, 122, 255, 0.3); }
+        .color-btn { width: 35px; height: 35px; padding: 0; border: 2px solid #fff; box-shadow: 0 2px 5px rgba(0,0,0,0.2); }
+        #btn-flip { background: #ffeb3b; color: #333; font-weight: bold; font-size: 18px; }
+
+        /* 左下角提示 */
+        #hint {
+            position: absolute; bottom: 20px; left: 20px; z-index: 101;
+            color: rgba(255,255,255,0.8); font-size: 16px; pointer-events: none;
+            text-shadow: 1px 1px 2px black; line-height: 1.5;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="status-box">正在启动摄像头...<br>首次加载模型需要几秒到一分钟<br>如果长时间不动，请按F12看是否有报错</div>
+    
+    <div id="hint">👌 <b>捏合</b>：绘画 <br>✊ <b>握拳</b>：清空全屏</div>
+
+    <div id="toolbar">
+        <div class="tool active" id="btn-pen" title="画笔">✏️</div>
+        <div class="tool" id="btn-eraser" title="橡皮">🧼</div>
+        <div class="tool" id="btn-clear" title="清空">🗑️</div>
+        <div style="width: 1px; height: 30px; background: #ccc; margin: 0 5px;"></div>
+        <div class="tool color-btn" style="background: #ff0000;" data-color="#ff0000"></div>
+        <div class="tool color-btn" style="background: #00ff00;" data-color="#00ff00"></div>
+        <div class="tool color-btn" style="background: #007AFF;" data-color="#007AFF"></div>
+        <div style="width: 1px; height: 30px; background: #ccc; margin: 0 5px;"></div>
+        <div class="tool" id="btn-flip" title="切换镜像模式">🔁</div>
+    </div>
+
+    <div class="stage" id="stage">
+        <video id="input_video" playsinline></video>
+        <canvas id="output_canvas"></canvas>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <script>
+        const videoElement = document.getElementById('input_video');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const stage = document.getElementById('stage');
+        const statusBox = document.getElementById('status-box');
+        
+        let isDrawing = false;
+        let currentMode = 'pen'; 
+        let currentColor = '#007AFF';
+        let lastX = 0;
+        let lastY = 0;
+        
+        // 握拳清空冷却时间
+        let lastClearTime = 0;
+        
+        let isMirrored = true;
+
+        const drawingLayer = document.createElement('canvas');
+        const drawCtx = drawingLayer.getContext('2d');
+
+        function resize() {
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+            drawingLayer.width = window.innerWidth;
+            drawingLayer.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        // 工具栏点击事件
+        document.querySelectorAll('.tool').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                if(btn.id === 'btn-flip') {
+                    isMirrored = !isMirrored;
+                    stage.style.transform = isMirrored ? 'scaleX(-1)' : 'scaleX(1)';
+                    btn.style.background = isMirrored ? '#ffeb3b' : '#fff';
+                    return;
+                }
+                if(btn.id === 'btn-clear') {
+                    clearCanvas();
+                    return;
+                }
+                if(btn.dataset.color) {
+                    currentMode = 'pen';
+                    currentColor = btn.dataset.color;
+                    updateActiveBtn(btn);
+                } else if (btn.id === 'btn-eraser') {
+                    currentMode = 'eraser';
+                    updateActiveBtn(btn);
+                } else if (btn.id === 'btn-pen') {
+                    currentMode = 'pen';
+                    currentColor = '#007AFF'; 
+                    updateActiveBtn(btn);
+                }
+            });
+        });
+
+        function updateActiveBtn(targetBtn) {
+            document.querySelectorAll('.tool').forEach(t => {
+                if(t.id !== 'btn-flip') t.classList.remove('active');
+            });
+            targetBtn.classList.add('active');
+        }
+
+        function clearCanvas() {
+            drawCtx.clearRect(0, 0, drawingLayer.width, drawingLayer.height);
+            // 闪烁特效
+            const flash = document.createElement('div');
+            Object.assign(flash.style, {
+                position: 'fixed', top: 0, left: 0, width: '100vw', height: '100vh',
+                background: 'white', opacity: '0.6', zIndex: 9999, pointerEvents: 'none', transition: 'opacity 0.2s'
+            });
+            document.body.appendChild(flash);
+            setTimeout(() => { flash.style.opacity = 0; }, 50);
+            setTimeout(() => { flash.remove(); }, 250);
+        }
+
+        function onResults(results) {
+            statusBox.style.display = 'none';
+
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.drawImage(drawingLayer, 0, 0);
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                
+                // 关键点
+                const thumbTip = landmarks[4];
+                const indexTip = landmarks[8];
+                const indexPip = landmarks[6];   
+                const middleTip = landmarks[12];
+                const middlePip = landmarks[10]; 
+                const ringTip = landmarks[16];
+                const ringPip = landmarks[14];   
+                const pinkyTip = landmarks[20];
+                const pinkyPip = landmarks[18];  
+
+                // 坐标转换
+                const x = indexTip.x * canvasElement.width;
+                const y = indexTip.y * canvasElement.height; // --- 这里已修复 ---
+
+                // === 握拳检测 ===
+                // 简单判定：四个指尖的 Y 坐标都大于对应的关节 Y 坐标 (屏幕向下为正，说明手指弯曲)
+                const isIndexFolded = indexTip.y > indexPip.y;
+                const isMiddleFolded = middleTip.y > middlePip.y;
+                const isRingFolded = ringTip.y > ringPip.y;
+                const isPinkyFolded = pinkyTip.y > pinkyPip.y;
+
+                if (isIndexFolded && isMiddleFolded && isRingFolded && isPinkyFolded) {
+                    const now = Date.now();
+                    if (now - lastClearTime > 1500) {
+                        clearCanvas();
+                        lastClearTime = now;
+                        
+                        // 画面文字提示
+                        drawCtx.save();
+                        drawCtx.font = "bold 60px sans-serif";
+                        drawCtx.fillStyle = "rgba(255,255,255,0.8)";
+                        drawCtx.textAlign = "center";
+                        drawCtx.textBaseline = "middle";
+                        drawCtx.fillText("✊ 已清空", drawingLayer.width/2, drawingLayer.height/2);
+                        drawCtx.restore();
+                    }
+                    isDrawing = false;
+                } 
+                // === 绘画逻辑 ===
+                else {
+                    const distance = Math.hypot(indexTip.x - thumbTip.x, indexTip.y - thumbTip.y);
+
+                    if (distance < 0.05) {
+                        if (!isDrawing) {
+                            isDrawing = true;
+                            lastX = x;
+                            lastY = y;
+                        }
+
+                        drawCtx.beginPath();
+                        drawCtx.moveTo(lastX, lastY);
+                        drawCtx.lineTo(x, y);
+                        drawCtx.lineCap = 'round';
+                        drawCtx.lineJoin = 'round';
+                        
+                        if (currentMode === 'eraser') {
+                            drawCtx.globalCompositeOperation = 'destination-out';
+                            drawCtx.lineWidth = 40;
+                        } else {
+                            drawCtx.globalCompositeOperation = 'source-over';
+                            drawCtx.strokeStyle = currentColor;
+                            drawCtx.lineWidth = 6;
+                        }
+                        drawCtx.stroke();
+                        lastX = x;
+                        lastY = y;
+
+                        canvasCtx.beginPath();
+                        canvasCtx.arc(x, y, 8, 0, 2*Math.PI);
+                        canvasCtx.fillStyle = '#00FF00';
+                        canvasCtx.fill();
+                    } else {
+                        isDrawing = false;
+                        canvasCtx.beginPath();
+                        canvasCtx.arc(x, y, 8, 0, 2*Math.PI);
+                        canvasCtx.strokeStyle = currentMode === 'eraser' ? '#aaa' : currentColor;
+                        canvasCtx.lineWidth = 3;
+                        canvasCtx.stroke();
+                    }
+                }
+            }
+            canvasCtx.restore();
+        }
+
+        const hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onResults);
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({image: videoElement}); },
+            width: 1280,
+            height: 720
+        });
+        camera.start();
+    </script>
+</body>
+</html>
